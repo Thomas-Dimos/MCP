@@ -1,0 +1,625 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MCP Master WebSocket Demo</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; background: #0b0f14; color: #e6edf3; }
+    header { padding: 16px; background: #0f172a; position: sticky; top: 0; z-index: 100; }
+    main { display: grid; grid-template-columns: 280px 1fr; gap: 16px; padding: 16px; }
+    .panel { background: #101826; border: 1px solid #1f2b3a; border-radius: 12px; padding: 12px; }
+    .cap { display: flex; flex-direction: column; gap: 8px; }
+    .cap h3 { margin: 0 0 8px; font-size: 14px; color: #93a4b7; text-transform: uppercase; letter-spacing: .06em; }
+    .cap .tool { border: 1px solid #203144; border-radius: 10px; padding: 8px; cursor: pointer; background:#0c1420; margin-bottom: 8px; }
+    .tool:hover { border-color: #4ade80; }
+    .tool code { color: #9bd5ff; font-size: 12px; }
+    .tool .desc { color: #93a4b7; font-size: 11px; margin-top: 4px; }
+    .chat { display: flex; flex-direction: column; height: 80vh; }
+    .messages { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 8px; border: 1px solid #1f2b3a; border-radius: 10px; background:#0c1420; }
+    .msg { padding: 8px 10px; border-radius: 8px; max-width: 80%; word-wrap: break-word; }
+    .user { align-self: flex-end; background: #1f4b2e; }
+    .assistant { align-self: flex-start; background: #1e293b; }
+    .tool { background: #132032; align-self: flex-start; }
+    .system { background: #2d1b69; align-self: flex-start; }
+    .notification { background: #0f2a1a; border-left: 3px solid #22c55e; align-self: flex-start; }
+    .composer { display: flex; gap: 8px; margin-top: 10px; }
+    input[type='text'] { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #203144; background: #09131d; color: #e6edf3; }
+    button { padding: 10px 14px; border-radius: 8px; border: 1px solid #203144; background: #132032; color: #e6edf3; cursor: pointer; }
+    button:hover { background: #1a2b42; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .status { padding: 8px; background: #1a2332; border-radius: 6px; margin-bottom: 8px; font-size: 12px; }
+    .status.connected { background: #1a3322; color: #4ade80; }
+    .status.error { background: #331a1a; color: #ef4444; }
+    .controls { display: flex; gap: 8px; margin-bottom: 12px; }
+    .controls button { font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header><strong>MCP Master WebSocket Demo</strong> — Single WebSocket endpoint with full elicitation support</header>
+  <main>
+    <aside class="panel">
+      <div class="cap">
+        <div id="connection-status" class="status">Not connected</div>
+        
+        <div class="controls">
+          <button id="reconnect-btn" disabled>Reconnect</button>
+        </div>
+        
+        <h3>Available Tools</h3>
+        <div id="tools"></div>
+      </div>
+    </aside>
+    
+    <section class="panel">
+      <div class="chat">
+        <div id="messages" class="messages"></div>
+        <div class="composer">
+          <input type="text" id="input" placeholder="Type tool command (e.g., 'create_user name:John email:john@test.com')" />
+          <button id="send">Send</button>
+          <button id="list-tools">List Tools</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    // Master WebSocket client
+    class MasterWSClient {
+      constructor(wsUrl = `ws://${window.location.host}/api/mcp/master`) {
+        this.wsUrl = wsUrl;
+        this.ws = null;
+        this.connected = false;
+        this.wsId = null;
+        this.requestId = 0;
+        this.pendingRequests = new Map(); // requestId -> { resolve, reject }
+        this.onElicitationRequest = null; // Callback for elicitation
+        this.onNotification = null; // Callback for MCP server notifications
+      }
+
+      connect() {
+        return new Promise((resolve, reject) => {
+          console.log('[Master WS Client] Connecting to:', this.wsUrl);
+          
+          this.ws = new WebSocket(this.wsUrl);
+
+          this.ws.onopen = () => {
+            console.log('[Master WS Client] WebSocket connection opened');
+          };
+
+          this.ws.onmessage = (event) => {
+            try {
+              const message = JSON.parse(event.data);
+              this.handleMessage(message);
+              
+              // Resolve connection promise on first connected message
+              if (message.type === 'connected' && !this.connected) {
+                this.connected = true;
+                this.wsId = message.wsId;
+                console.log('[Master WS Client] Connected with ID:', this.wsId);
+                resolve({ success: true, wsId: this.wsId });
+              }
+            } catch (error) {
+              console.error('[Master WS Client] Error parsing message:', error);
+            }
+          };
+
+          this.ws.onerror = (error) => {
+            console.error('[Master WS Client] WebSocket error:', error);
+            reject(error);
+          };
+
+          this.ws.onclose = () => {
+            console.log('[Master WS Client] WebSocket connection closed');
+            this.connected = false;
+            this.wsId = null;
+          };
+
+          // Connection timeout
+          setTimeout(() => {
+            if (!this.connected) {
+              reject(new Error('WebSocket connection timeout'));
+            }
+          }, 5000);
+        });
+      }
+
+      handleMessage(message) {
+        console.log('[Master WS Client] Received message:', message);
+
+        if (message.type === 'response') {
+          // Handle response to a request
+          const pending = this.pendingRequests.get(message.requestId);
+          if (pending) {
+            this.pendingRequests.delete(message.requestId);
+            pending.resolve(message.data);
+          }
+        } else if (message.type === 'error') {
+          // Handle error response
+          const pending = this.pendingRequests.get(message.requestId);
+          if (pending) {
+            this.pendingRequests.delete(message.requestId);
+            pending.reject(new Error(message.error));
+          }
+        } else if (message.type === 'elicitationRequest') {
+          // Handle elicitation request
+          this.handleElicitationRequest(message);
+        } else if (message.type === 'connected') {
+          // Already handled in onmessage
+        } else if (message.type === 'autoConnected') {
+          // Handle auto-connect notification
+          if (this.onAutoConnected) {
+            this.onAutoConnected(message);
+          }
+        } else if (message.type === 'autoConnectError') {
+          // Handle auto-connect error
+          if (this.onAutoConnectError) {
+            this.onAutoConnectError(message);
+          }
+        } else if (message.type === 'notification') {
+          // Handle notification from MCP server (forwarded via WebSocket)
+          console.log('[Master WS Client] Notification received:', message.notification);
+          if (this.onNotification) {
+            this.onNotification(message.notification);
+          }
+        } else {
+          console.warn('[Master WS Client] Unknown message type:', message.type);
+        }      }
+
+      async handleElicitationRequest(message) {
+        const { elicitationId, request } = message;
+        console.log('[Master WS Client] Elicitation request received:', elicitationId, request);
+
+        try {
+          let response;
+          
+          if (this.onElicitationRequest) {
+            response = await this.onElicitationRequest(request);
+          } else {
+            console.warn('[Master WS Client] No elicitation handler, declining');
+            response = { action: 'decline' };
+          }
+
+          // Send response back to server
+          await this.sendElicitationResponse(elicitationId, response);
+        } catch (error) {
+          console.error('[Master WS Client] Error handling elicitation:', error);
+          await this.sendElicitationResponse(elicitationId, { action: 'cancel' });
+        }
+      }
+
+      sendElicitationResponse(elicitationId, response) {
+        return this.sendRequest('elicitationResponse', {
+          elicitationId,
+          action: response.action,
+          content: response.content
+        });
+      }
+
+      sendRequest(type, data = {}) {
+        return new Promise((resolve, reject) => {
+          if (!this.connected || !this.ws) {
+            reject(new Error('WebSocket not connected'));
+            return;
+          }
+
+          const requestId = ++this.requestId;
+          this.pendingRequests.set(requestId, { resolve, reject });
+
+          this.ws.send(JSON.stringify({
+            type,
+            requestId,
+            data
+          }));
+
+          // Request timeout
+          // setTimeout(() => {
+          //   if (this.pendingRequests.has(requestId)) {
+          //     this.pendingRequests.delete(requestId);
+          //     reject(new Error('Request timeout'));
+          //   }
+          // }, 30000); // 30 second timeout
+        });
+      }
+
+      async mcpConnect() {
+        return await this.sendRequest('connect');
+      }
+
+      async mcpDisconnect() {
+        return await this.sendRequest('disconnect');
+      }
+
+      async getStatus() {
+        return await this.sendRequest('status');
+      }
+
+      async listTools() {
+        return await this.sendRequest('listTools');
+      }
+
+      async callTool(toolName, args = {}) {
+        return await this.sendRequest('callTool', { toolName, args });
+      }
+
+      async quickCall(toolName, args = {}) {
+        return await this.sendRequest('quickCall', { toolName, args });
+      }
+
+      async parseToolCall(input) {
+        return await this.sendRequest('parseToolCall', { input });
+      }
+
+      disconnect() {
+        if (this.ws) {
+          this.ws.close();
+          this.ws = null;
+          this.connected = false;
+          this.wsId = null;
+          this.pendingRequests.clear();
+        }
+      }
+    }
+
+    // Initialize UI
+    const messagesEl = document.getElementById('messages');
+    const toolsEl = document.getElementById('tools');
+    const inputEl = document.getElementById('input');
+    const sendBtn = document.getElementById('send');
+    const listToolsBtn = document.getElementById('list-tools');
+    const statusEl = document.getElementById('connection-status');
+    const reconnectBtn = document.getElementById('reconnect-btn');
+
+    let wsClient = null;
+    let tools = [];
+
+    // Helper functions
+    function addMsg(type, content) {
+      const msg = document.createElement('div');
+      msg.className = `msg ${type}`;
+      
+      if (typeof content === 'object') {
+        msg.innerHTML = `<pre style="margin: 0; white-space: pre-wrap;">${JSON.stringify(content, null, 2)}</pre>`;
+      } else {
+        msg.textContent = content;
+      }
+      
+      messagesEl.appendChild(msg);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    function updateStatus(status, isConnected = false) {
+      statusEl.textContent = status;
+      statusEl.className = `status ${isConnected ? 'connected' : (status.includes('Error') ? 'error' : '')}`;
+      reconnectBtn.disabled = isConnected;
+    }
+
+    function displayTools(toolsList) {
+      tools = toolsList;
+      toolsEl.innerHTML = '';
+      
+      if (!tools || tools.length === 0) {
+        toolsEl.innerHTML = '<div style="color: #93a4b7; font-size: 12px;">No tools available</div>';
+        return;
+      }
+      
+      tools.forEach(tool => {
+        const toolEl = document.createElement('div');
+        toolEl.className = 'tool';
+        toolEl.innerHTML = `
+          <code>${tool.name}</code>
+          <div class="desc">${tool.description || 'No description'}</div>
+        `;
+        toolEl.onclick = () => {
+          const args = tool.inputSchema?.properties ? 
+            Object.keys(tool.inputSchema.properties).map(key => `${key}:value`).join(' ') : '';
+          setInput(`${tool.name} ${args}`.trim());
+        };
+        toolsEl.appendChild(toolEl);
+      });
+    }
+
+    function setInput(value) {
+      inputEl.value = value;
+      inputEl.focus();
+    }
+
+    // Parse tool call string (e.g., "tool_name arg1:value1 arg2:value2")
+    function parseToolCall(input) {
+      const parts = input.trim().split(/\s+/);
+      const toolName = parts[0];
+      const args = {};
+      
+      for (let i = 1; i < parts.length; i++) {
+        const part = parts[i];
+        if (part.includes(':')) {
+          const [key, ...valueParts] = part.split(':');
+          args[key] = valueParts.join(':');
+        }
+      }
+      
+      return { toolName, args };
+    }
+
+    // Elicitation dialog
+    async function showElicitationDialog(request) {
+      return new Promise((resolve) => {
+        const modal = document.createElement('div');
+        modal.style.cssText = `
+          position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+          background: rgba(0,0,0,0.8); z-index: 1000;
+          display: flex; align-items: center; justify-content: center;
+        `;
+        
+        const dialog = document.createElement('div');
+        dialog.style.cssText = `
+          background: #101826; border: 1px solid #1f2b3a; border-radius: 12px;
+          padding: 24px; max-width: 500px; min-width: 400px;
+          color: #e6edf3; max-height: 80vh; overflow-y: auto;
+        `;
+        
+        const form = buildElicitationForm(request);
+        
+        dialog.innerHTML = `
+          <h3 style="margin: 0 0 16px; color: #4ade80;">📋 Server Request</h3>
+          <p style="margin: 0 0 16px; color: #93a4b7;">${request.message}</p>
+          ${form.html}
+          <div style="display: flex; gap: 8px; margin-top: 16px; justify-content: flex-end;">
+            <button id="elicit-cancel" style="padding: 8px 16px; background: #1e293b; border: 1px solid #374151; border-radius: 6px; color: #e6edf3; cursor: pointer;">Cancel</button>
+            <button id="elicit-decline" style="padding: 8px 16px; background: #7f1d1d; border: 1px solid #991b1b; border-radius: 6px; color: #e6edf3; cursor: pointer;">Decline</button>
+            <button id="elicit-accept" style="padding: 8px 16px; background: #065f46; border: 1px solid #059669; border-radius: 6px; color: #e6edf3; cursor: pointer;">Accept</button>
+          </div>
+        `;
+        
+        modal.appendChild(dialog);
+        document.body.appendChild(modal);
+        
+        document.getElementById('elicit-cancel').onclick = () => {
+          document.body.removeChild(modal);
+          resolve({ action: 'cancel' });
+        };
+        
+        document.getElementById('elicit-decline').onclick = () => {
+          document.body.removeChild(modal);
+          resolve({ action: 'decline' });
+        };
+        
+        document.getElementById('elicit-accept').onclick = () => {
+          const data = form.getData();
+          document.body.removeChild(modal);
+          resolve({ action: 'accept', content: data });
+        };
+
+        addMsg('system', `💬 Server requesting input: ${request.message}`);
+      });
+    }
+
+    function buildElicitationForm(request) {
+      if (!request.requestedSchema || !request.requestedSchema.properties) {
+        return {
+          html: '<p style="color: #93a4b7; font-style: italic;">No input required</p>',
+          getData: () => ({})
+        };
+      }
+      
+      const properties = request.requestedSchema.properties;
+      const required = request.requestedSchema.required || [];
+      let html = '';
+      
+      Object.entries(properties).forEach(([key, prop]) => {
+        const isRequired = required.includes(key);
+        const label = prop.title || key;
+        const description = prop.description || '';
+        
+        html += `<div style="margin-bottom: 12px;">`;
+        html += `<label style="display: block; margin-bottom: 4px; font-weight: 500;">${label}${isRequired ? ' *' : ''}</label>`;
+        
+        if (prop.enum) {
+          html += `<select id="elicit-${key}" style="width: 100%; padding: 8px; background: #09131d; border: 1px solid #203144; border-radius: 6px; color: #e6edf3;">`;
+          html += `<option value="">-- Select --</option>`;
+          prop.enum.forEach((value, i) => {
+            const displayName = prop.enumNames ? prop.enumNames[i] : value;
+            html += `<option value="${value}">${displayName}</option>`;
+          });
+          html += `</select>`;
+        } else if (prop.type === 'boolean') {
+          html += `<input type="checkbox" id="elicit-${key}" style="margin-right: 8px;">`;
+          html += `<span style="color: #93a4b7;">Check to enable</span>`;
+        } else {
+          const inputType = prop.type === 'number' ? 'number' : (prop.format === 'email' ? 'email' : 'text');
+          html += `<input type="${inputType}" id="elicit-${key}" placeholder="${description}" ${isRequired ? 'required' : ''} style="width: 100%; padding: 8px; background: #09131d; border: 1px solid #203144; border-radius: 6px; color: #e6edf3; box-sizing: border-box;">`;
+        }
+        
+        if (description) {
+          html += `<div style="font-size: 11px; color: #6b7280; margin-top: 2px;">${description}</div>`;
+        }
+        html += `</div>`;
+      });
+      
+      return {
+        html,
+        getData: () => {
+          const data = {};
+          Object.keys(properties).forEach(key => {
+            const element = document.getElementById(`elicit-${key}`);
+            if (element) {
+              if (element.type === 'checkbox') {
+                data[key] = element.checked;
+              } else if (element.type === 'number') {
+                data[key] = element.value ? parseFloat(element.value) : undefined;
+              } else {
+                const value = element.value.trim();
+                if (value) data[key] = value;
+              }
+            }
+          });
+          return data;
+        }
+      };
+    }
+
+    // Helper function to connect
+    async function connectToServer() {
+      try {
+        updateStatus('Connecting...', false);
+        
+        // Create WebSocket client
+        wsClient = new MasterWSClient();
+        
+        // Set up elicitation handler
+        wsClient.onElicitationRequest = async (request) => {
+          console.log('[UI] Elicitation request:', request);
+          const response = await showElicitationDialog(request);
+          console.log('[UI] User response:', response);
+          return response;
+        };
+
+        // Set up notification handler for MCP server notifications
+        wsClient.onNotification = (notification) => {
+          console.log('[UI] Notification received:', notification);
+          // Display notification as a message
+          addMsg('notification', `📡 ${notification.data || notification.message || JSON.stringify(notification)}`);
+        };
+
+        // Handle auto-connect success
+        wsClient.onAutoConnected = async (message) => {
+          console.log('[UI] Auto-connected:', message);
+          updateStatus('✅ Connected and ready!', true);
+          addMsg('system', '🎯 Automatically connected to MCP server');
+          
+          // Load tools after auto-connect
+          try {
+            const toolsResult = await wsClient.listTools();
+            if (toolsResult.success && toolsResult.tools) {
+              displayTools(toolsResult.tools);
+              addMsg('system', `📋 Loaded ${toolsResult.tools.length} tools`);
+            }
+          } catch (error) {
+            console.error('[UI] Error loading tools:', error);
+            addMsg('system', `⚠️ Warning: Could not load tools: ${error.message}`);
+          }
+        };
+
+        // Handle auto-connect error
+        wsClient.onAutoConnectError = (message) => {
+          console.error('[UI] Auto-connect error:', message);
+          updateStatus(`❌ Auto-connect failed: ${message.error}`, false);
+          addMsg('system', `❌ Auto-connect failed: ${message.error}`);
+        };
+        
+        // Connect WebSocket (auto-connect will happen on server side)
+        await wsClient.connect();
+        
+      } catch (error) {
+        console.error('[UI] Connection error:', error);
+        updateStatus(`❌ Error: ${error.message}`, false);
+        addMsg('system', `❌ Connection error: ${error.message}`);
+        
+        if (wsClient) {
+          wsClient.disconnect();
+          wsClient = null;
+        }
+      }
+    }
+
+    // Event handlers
+    reconnectBtn.addEventListener('click', async () => {
+      try {
+        // Disconnect first if connected
+        if (wsClient) {
+          await wsClient.mcpDisconnect();
+          wsClient.disconnect();
+          wsClient = null;
+        }
+        
+        tools = [];
+        displayTools([]);
+        addMsg('system', '� Reconnecting...');
+        
+        // Connect again
+        await connectToServer();
+      } catch (error) {
+        console.error('[UI] Reconnect error:', error);
+        addMsg('system', `❌ Reconnect error: ${error.message}`);
+      }
+    });
+
+    sendBtn.addEventListener('click', async () => {
+      const input = inputEl.value.trim();
+      if (!input) return;
+
+      inputEl.value = '';
+      addMsg('user', input);
+
+      if (!wsClient || !wsClient.connected) {
+        addMsg('system', '❌ Not connected. Click Connect first.');
+        return;
+      }
+
+      try {
+        const { toolName, args } = parseToolCall(input);
+        console.log('[UI] Calling tool:', toolName, args);
+        
+        const result = await wsClient.callTool(toolName, args);
+        
+        if (result.success && result.result) {
+          if (result.result.content) {
+            result.result.content.forEach(item => {
+              if (item.type === 'text') {
+                addMsg('tool', `✅ ${item.text}`);
+              } else {
+                addMsg('tool', item);
+              }
+            });
+          } else {
+            addMsg('tool', result.result);
+          }
+        } else {
+          addMsg('assistant', `❌ Error: ${result.error || 'Unknown error'}`);
+        }
+      } catch (error) {
+        console.error('[UI] Tool call error:', error);
+        addMsg('assistant', `❌ Error: ${error.message}`);
+      }
+    });
+
+    listToolsBtn.addEventListener('click', async () => {
+      if (!wsClient || !wsClient.connected) {
+        addMsg('system', '❌ Not connected. Click Connect first.');
+        return;
+      }
+
+      try {
+        const result = await wsClient.listTools();
+        if (result.success && result.tools) {
+          displayTools(result.tools);
+          addMsg('system', `📋 Listed ${result.tools.length} tools`);
+        } else {
+          addMsg('system', `❌ Error: ${result.error || 'Failed to list tools'}`);
+        }
+      } catch (error) {
+        console.error('[UI] List tools error:', error);
+        addMsg('system', `❌ Error: ${error.message}`);
+      }
+    });
+
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendBtn.click();
+      }
+    });
+
+    // Make setInput globally available
+    window.setInput = setInput;
+
+    // Initial status
+    updateStatus('Connecting...', false);
+    addMsg('system', '👋 Welcome to the Master WebSocket demo!');
+    addMsg('system', '💡 Connecting automatically...');
+
+    // Auto-connect on page load
+    connectToServer();
+  </script>
+</body>
+</html>
